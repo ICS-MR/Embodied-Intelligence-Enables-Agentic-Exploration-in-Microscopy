@@ -34,6 +34,7 @@ except Exception:
     torch = None
 
 from bootstrap.microscope_semantics import objective_pixel_size_um
+from core_tool.frame_renderer import FrameRenderer, IdentityFrameRenderer
 logger = logging.getLogger(__name__)
 
 # Wall-clock caps for autofocus/autobrightness/autoexposure. Defaults only;
@@ -398,6 +399,7 @@ class MicroscopeController(BaseTool):
         *,
         system_config: Any = None,
         detection_targets: Optional[Dict[str, Dict[str, Any]]] = None,
+        frame_renderer: Optional[FrameRenderer] = None,
     ):
         if system_config is None:
             raise ValueError(
@@ -418,6 +420,11 @@ class MicroscopeController(BaseTool):
         }
         self.detection_targets = detection_targets
         self.system_config = system_config
+        self.frame_renderer = frame_renderer or IdentityFrameRenderer()
+        if not callable(getattr(self.frame_renderer, "render", None)):
+            raise TypeError("frame_renderer must provide a callable render() method")
+        if not hasattr(self.frame_renderer, "auto_contrast_enabled"):
+            raise TypeError("frame_renderer must provide auto_contrast_enabled")
         self.objective_labels = dict(getattr(system_config, "objective_labels", {}))
         self.dichroic_colors = dict(getattr(system_config, "dichroic_colors", {}))
         self.objectives = dict(getattr(system_config, "objectives", {}))
@@ -540,8 +547,7 @@ class MicroscopeController(BaseTool):
         self._task_progress_lock = threading.Lock()
         self._last_task_progress: Optional[Dict[str, Any]] = None
 
-        # Auto contrast
-        self.auto_contrast_enabled = True
+        self.auto_contrast_enabled = bool(self.frame_renderer.auto_contrast_enabled)
         self.contrast_percentile = 0.1
         self._detection_models: Dict[str, Any] = {}
         self._stage_image_measured_pixel_sizes: Dict[str, float] = {}
@@ -1112,6 +1118,32 @@ class MicroscopeController(BaseTool):
     def _is_brightfield_channel(self, channel: str) -> bool:
         brightfield_label = self._configured_brightfield_label()
         return bool(brightfield_label) and str(channel or "").strip() == brightfield_label
+
+    def _apply_frame_postprocessing(
+        self,
+        image: np.ndarray,
+        *,
+        objective_label: Optional[str] = None,
+        channel_label: Optional[str] = None,
+    ) -> np.ndarray:
+        """Apply the injected frame renderer using the current microscope state."""
+        resolved_objective = str(
+            objective_label or self.current_objective or self.get_objective()
+        ).strip()
+        resolved_channel = str(
+            channel_label or self.current_channel or self.get_channel()
+        ).strip()
+        exposure_ms = (
+            float(self.current_exposure_time)
+            if float(self.current_exposure_time) > 0
+            else float(self.get_exposure())
+        )
+        return self.frame_renderer.render(
+            np.asarray(image),
+            objective_label=resolved_objective,
+            channel_label=resolved_channel,
+            exposure_ms=exposure_ms,
+        )
 
     # ====== Transmitted-light brightness control ======
     def _clamp_brightness(self, brightness: int) -> int:
@@ -1719,7 +1751,7 @@ class MicroscopeController(BaseTool):
 
     def _publish_preview_frame(self, img: np.ndarray) -> None:
         """Refresh the preview cache from an arbitrary raw frame."""
-        processed_img = self._process_image_for_display(img)
+        processed_img = self._process_image_for_display(self._apply_frame_postprocessing(img))
         with self.img_lock:
             self.latest_display_frame = processed_img.copy()
             self.last_preview_frame_at = time.monotonic()
@@ -1745,9 +1777,18 @@ class MicroscopeController(BaseTool):
 
     # ====== Image acquisition ======
     def _get_image(self, width_micro=None, height_micro=None) -> ImagingData:
-        if width_micro and height_micro:
-            return self._acquire_stitch_mosaic(width_micro, height_micro)
-        return self._acquire_single_image()
+        if not width_micro or not height_micro:
+            return self._acquire_single_image()
+
+        grid = self._calculate_stitch_grid(width_micro, height_micro)
+        if int(grid["rows"]) == 1 and int(grid["cols"]) == 1:
+            return self._acquire_single_image()
+
+        return self._acquire_stitch_mosaic(
+            width_micro,
+            height_micro,
+            grid=grid,
+        )
 
     def _snap_raw_image(self) -> np.ndarray:
         with self._acquisition_guard():
@@ -1761,7 +1802,7 @@ class MicroscopeController(BaseTool):
                     img = self.core.getImage()
                     if img is None:
                         raise RuntimeError("Acquisition failed")
-                    return img.copy()
+                    return self._apply_frame_postprocessing(img.copy())
                 finally:
                     if was_continuous:
                         self.core.startContinuousSequenceAcquisition(0)
@@ -1801,13 +1842,21 @@ class MicroscopeController(BaseTool):
             return float(np.iinfo(image_array.dtype).max)
         return max(float(np.nanmax(image_array)), 1.0)
 
-    def _acquire_stitch_mosaic(self, width_micro: float, height_micro: float, overlap=0) -> ImagingData:
+    def _acquire_stitch_mosaic(
+        self,
+        width_micro: float,
+        height_micro: float,
+        overlap=0,
+        *,
+        grid: Optional[Dict[str, float]] = None,
+    ) -> ImagingData:
         """Formal stitched acquisition: returns ImagingData with metadata"""
         with self._acquisition_guard():
             initial_x, initial_y = self.get_x_y_position()
             initial_z = self.get_z_position()
             current_obj = self.get_objective()
-            grid = self._calculate_stitch_grid(width_micro, height_micro, overlap=overlap)
+            if grid is None:
+                grid = self._calculate_stitch_grid(width_micro, height_micro, overlap=overlap)
             fov_width = float(grid["fov_width"])
             fov_height = float(grid["fov_height"])
             step_x = float(grid["step_x"])

@@ -14,6 +14,8 @@ import numpy as np
 
 from adapters.tool_registry import ToolRegistry
 from agent.experiment_executor import ExperimentExecuteAgent
+from core_tool.demo_environment import DemoFrameRenderer
+from core_tool.frame_renderer import IdentityFrameRenderer
 from core_tool.tool_utils import SayCapture
 from runtime.agent_factory import build_microscope_executor_cfg, build_system_executor_cfg, build_user_executor_cfg
 from runtime.executor_timeout import resolve_in_process_executor_timeout_seconds
@@ -167,6 +169,9 @@ def _instantiate_system_tool_env(
     detection_targets: Dict[str, Dict[str, Any]],
     output_dir: str,
     storage_manager: StorageManager,
+    *,
+    role: str,
+    role_mode: str,
 ) -> Any:
     def _supports_kwarg(name: str) -> bool:
         signature = inspect.signature(tool_cls.__init__)
@@ -180,6 +185,13 @@ def _instantiate_system_tool_env(
         kwargs["system_config"] = system_config
     if _supports_kwarg("detection_targets"):
         kwargs["detection_targets"] = {key: dict(value) for key, value in detection_targets.items()}
+    if _supports_kwarg("frame_renderer"):
+        if role != "microscope":
+            raise ToolManifestError(f"Only microscope tools may receive frame_renderer, got role '{role}'")
+        if role_mode == "demo":
+            kwargs["frame_renderer"] = DemoFrameRenderer(system_config)
+        else:
+            kwargs["frame_renderer"] = IdentityFrameRenderer()
 
     if constructor_kind == "microscope":
         return tool_cls(system_config.CONFIG_PATH, system_config.MM_DIR, output_dir, storage_manager, **kwargs)
@@ -491,6 +503,8 @@ def assemble_runtime_tools(
             detection_targets,
             output_dir,
             storage_manager,
+            role=role,
+            role_mode=role_mode,
         )
         executor = ExperimentExecuteAgent(
             spec.platform_name,

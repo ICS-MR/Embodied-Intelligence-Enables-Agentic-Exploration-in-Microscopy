@@ -564,8 +564,8 @@ def build_demo_startup_overrides() -> Dict[str, Any]:
         "exposure": 100.0,
         "brightness": 100,
         "z_position": 0.0,
-        "x_position": 0.0,
-        "y_position": 0.0,
+        "x_position": 50000.0,
+        "y_position": 50000.0,
     }
 
 
